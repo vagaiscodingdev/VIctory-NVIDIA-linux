@@ -1,0 +1,78 @@
+diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
+index 2ab97aa..dfd6a3a 100644
+--- a/libs/vkd3d/cache.c
++++ b/libs/vkd3d/cache.c
+@@ -582,6 +582,20 @@ out:
+     return ret;
+ }
+ 
++/* Size of the driver's pipeline cache data a blob carries (0 for none). */
++size_t vkd3d_cached_pipeline_state_vk_cache_size(const struct d3d12_cached_pipeline_state *state)
++{
++    const struct vkd3d_pipeline_blob *blob = state->blob.pCachedBlob;
++    const struct vkd3d_pipeline_blob_chunk *chunk;
++    size_t payload_size;
++
++    if (!blob || state->blob.CachedBlobSizeInBytes < sizeof(*blob))
++        return 0;
++    payload_size = state->blob.CachedBlobSizeInBytes - offsetof(struct vkd3d_pipeline_blob, data);
++    chunk = find_blob_chunk(CONST_CAST_CHUNK_BASE(blob), payload_size, VKD3D_PIPELINE_BLOB_CHUNK_TYPE_PIPELINE_CACHE);
++    return chunk ? chunk->size : 0;
++}
++
+ HRESULT vkd3d_create_pipeline_cache_from_d3d12_desc(struct d3d12_device *device,
+         const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache)
+ {
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 08b9e26..2041ac0 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -9225,9 +9225,7 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+     switch (heap_type)
+     {
+         case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
+-            /* Only expose very large descriptor heaps if we have ReBAR available.
+-             * Otherwise we risk spilling to sysmem. */
+-            if (d3d12_device_use_descriptor_heap(device) && device->memory_info.has_gpu_upload_heap)
++            if (d3d12_device_use_descriptor_heap(device))
+             {
+                 VkDeviceSize useable_size =
+                     device->device_info.descriptor_heap_properties.maxResourceHeapSize -
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 8a552e2..82f04c4 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -6504,8 +6504,19 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
+         d3d12_pipeline_state_destroy_shader_modules(object, device);
+ 
+     /* We don't expect to serialize the PSO blob if we loaded it from cache.
+-     * Free the cache now to save on memory. */
+-    if (desc_cached_pso->blob.CachedBlobSizeInBytes)
++     * Free the cache now to save on memory.
++     * Unless the driver compiled anyway (its cache data grew: the blob's data did not match what it was
++     * asked for this time, as NVIDIA's often does not): then the cache and SPIR-V stay, so that the
++     * application can take a blob that matches from GetCachedBlob. */
++    size_t vk_cache_after = 0;
++    if (desc_cached_pso->blob.CachedBlobSizeInBytes && object->vk_pso_cache &&
++            VK_CALL(vkGetPipelineCacheData(device->vk_device, object->vk_pso_cache, &vk_cache_after, NULL)) == VK_SUCCESS &&
++            vk_cache_after > vkd3d_cached_pipeline_state_vk_cache_size(desc_cached_pso))
++    {
++        if (VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_LOG))
++            INFO("Cached PSO blob did not prevent a compile; keeping its pipeline cache for GetCachedBlob.\n");
++    }
++    else if (desc_cached_pso->blob.CachedBlobSizeInBytes)
+     {
+         VK_CALL(vkDestroyPipelineCache(device->vk_device, object->vk_pso_cache, NULL));
+         object->vk_pso_cache = VK_NULL_HANDLE;
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 26b09c1..483edf3 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -2647,6 +2647,7 @@ HRESULT d3d12_pipeline_library_create(struct d3d12_device *device, const void *b
+ 
+ VkResult vkd3d_create_pipeline_cache(struct d3d12_device *device,
+         size_t size, const void *data, VkPipelineCache *cache);
++size_t vkd3d_cached_pipeline_state_vk_cache_size(const struct d3d12_cached_pipeline_state *state);
+ HRESULT vkd3d_create_pipeline_cache_from_d3d12_desc(struct d3d12_device *device,
+         const struct d3d12_cached_pipeline_state *state, VkPipelineCache *cache);
+ HRESULT vkd3d_get_cached_spirv_code_from_d3d12_desc(
